@@ -72,19 +72,33 @@ export function clear() {
 // ============================
 export async function analyze() {
   if (!url.value.trim()) {
-    alert("Pega un enlace válido")
-    return
+    alert("Please enter a valid URL.");
+    return;
   }
 
-  loadingButton.value = "analyze"
+  loadingButton.value = "analyze";
 
   try {
-    const res = await fetch(`/api/info?url=${encodeURIComponent(url.value)}`)
-    info.value = await res.json()
-  } catch {
-    alert("Error analizando")
+    const res = await fetch(
+      `/api/info?url=${encodeURIComponent(url.value)}`
+    );
+
+    const data = await res.json();
+
+    if (!res.ok) {
+      throw new Error(data.error || "Error analyzing URL.");
+    }
+
+    info.value = data;
+    currentPage.value = 1;
+
+  } catch (err) {
+    console.error("Analyze error:", err);
+    info.value = null;
+    alert(err.message);
+
   } finally {
-    loadingButton.value = null
+    loadingButton.value = null;
   }
 }
 
@@ -107,10 +121,8 @@ export function totalPages() {
 // ============================
 async function downloadSingle(extension, video) {
   const key = `${extension}-${video.url}`;
-
   loadingButton.value = key;
 
-  // Create temporary progress information on the video
   video.status = "starting";
   video.progress = 0;
   video.speed = null;
@@ -119,61 +131,81 @@ async function downloadSingle(extension, video) {
   try {
     const startRes = await fetch(
       `/api/download/start?url=${encodeURIComponent(video.url)}` +
-      `&extension=${extension}` +
-      `&title=${encodeURIComponent(video.title)}`
+      `&extension=${encodeURIComponent(extension)}` +
+      `&title=${encodeURIComponent(video.title || "download")}`
     );
 
+    const startData = await startRes.json();
+
     if (!startRes.ok) {
-      throw new Error("Could not start download");
+      throw new Error(startData.error || "Could not start download.");
     }
 
-    const { jobId } = await startRes.json();
+    const { jobId } = startData;
 
-    let finished = false;
+    if (!jobId) {
+      throw new Error("The server did not return a download job ID.");
+    }
 
-    while (!finished) {
+    const startedAt = Date.now();
+    const timeoutMs = 6 * 60 * 60 * 1000;
+
+    while (true) {
+      if (Date.now() - startedAt > timeoutMs) {
+        throw new Error("Download timed out.");
+      }
+
       const statusRes = await fetch(
-        `/api/download/status?jobId=${jobId}`
+        `/api/download/status?jobId=${encodeURIComponent(jobId)}`
       );
 
       const data = await statusRes.json();
 
+      if (!statusRes.ok) {
+        throw new Error(data.error || "Could not retrieve download status.");
+      }
+
       video.status = data.status;
       video.progress = data.progress || 0;
-      video.speed = data.speed;
-      video.eta = data.eta;
+      video.speed = data.speed || null;
+      video.eta = data.eta || null;
 
       if (data.status === "completed") {
-        finished = true;
+        const fileRes = await fetch(
+          `/api/download/file?jobId=${encodeURIComponent(jobId)}`
+        );
+
+        if (!fileRes.ok) {
+          throw new Error("The download finished, but the file could not be retrieved.");
+        }
+
+        const blob = await fileRes.blob();
+        const objectUrl = URL.createObjectURL(blob);
 
         const link = document.createElement("a");
-
-        link.href =
-          `/api/download/file?jobId=${encodeURIComponent(jobId)}`;
-
-        link.download = data.file;
-
+        link.href = objectUrl;
+        link.download = data.file || "download";
+        document.body.appendChild(link);
         link.click();
+        link.remove();
 
-      } else if (data.status === "error") {
-        throw new Error(data.error || "Download failed");
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+
+        video.status = "completed";
+        break;
       }
 
-      if (!finished) {
-        await new Promise(resolve =>
-          setTimeout(resolve, 500)
-        );
+      if (data.status === "error") {
+        throw new Error(data.error || "Download failed.");
       }
+
+      await new Promise(resolve => setTimeout(resolve, 1000));
     }
 
   } catch (err) {
     console.error("Single download error:", err);
-
     video.status = "error";
-
-    alert(
-      `Download failed:\n\n${err.message}`
-    );
+    alert(`Download failed:\n\n${err.message}`);
 
   } finally {
     loadingButton.value = null;
@@ -194,10 +226,12 @@ async function downloadPlaylist(extension, videos) {
 
   const downloadedSet = new Set();
   let finished = false;
+  let finalData = null;
 
   while (!finished) {
     const statusRes = await fetch(`/api/playlist/status?jobId=${jobId}`);
     const data = await statusRes.json();
+    finalData = data;
 
     data.videos.forEach((serverVideo, i) => {
       const localVideo = info.value.videos.find(v => v.url === serverVideo.url);
@@ -224,7 +258,7 @@ async function downloadPlaylist(extension, videos) {
     await new Promise(r => setTimeout(r, 500));
   }
 
-  const failedVideos = data.videos.filter(
+  const failedVideos = finalData.videos.filter(
     video => video.status === "error"
   );
 

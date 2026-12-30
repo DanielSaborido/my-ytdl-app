@@ -109,20 +109,12 @@ function analyzeWithYTDLP(targetUrl) {
   return new Promise((resolve, reject) => {
 
     const args = [
-      "-J",
-      "--flat-playlist",
-      "--skip-download",
-
-      "--no-warnings",
-
-      "--extractor-args",
-      "youtube:player_client=android",
-
-      "--cookies-from-browser",
-      "chrome",
-
-      targetUrl
-    ];
+  "-J",
+  "--flat-playlist",
+  "--skip-download",
+  "--no-warnings",
+  targetUrl
+];
 
     const ytdlp = spawn(YTDLP_PATH, args);
 
@@ -144,14 +136,20 @@ function analyzeWithYTDLP(targetUrl) {
       }
 
       try {
-        resolve(JSON.parse(out));
+        const parsed = JSON.parse(out);
+
+        if (!parsed || typeof parsed !== "object") {
+          return reject(
+            new Error("yt-dlp returned empty video information.")
+          );
+        }
+
+        resolve(parsed);
       } catch (e) {
         console.error("JSON PARSE ERROR");
         console.error(out);
-
         reject(e);
       }
-
     });
 
     ytdlp.on("error", reject);
@@ -163,28 +161,27 @@ function analyzeWithYTDLP(targetUrl) {
 // STREAM SINGLE DOWNLOAD
 // ===============================================================
 async function streamFromYTDLP(targetUrl, format, title, jobId) {
-  const ext = format === "audio" ? "mp3" : "mp4";
+  const isAudio = format === "audio" || format === "mp3";
+  const ext = isAudio ? "mp3" : "mp4";
 
-  const filename = `${safeTitle(title)}.${ext}`;
+  const filename = `${Date.now()}-${safeTitle(title)}.${ext}`;
+  const filepath = path.join(DOWNLOAD_DIR, filename);
 
-  const filepath = path.join(
-    DOWNLOAD_DIR,
-    `${Date.now()}-${filename}`
-  );
+  const job = singleDownloadJobs[jobId];
+  if (!job) return;
+
+  job.status = "downloading";
 
   const args = [];
 
-  if (format === "audio") {
+  if (isAudio) {
     args.push(
-      "-f", "bestaudio",
-      "--extract-audio",
-      "--audio-format", "mp3",
-      "--ffmpeg-location", ffmpegPath
+      "-f", "bestaudio[ext=m4a]/bestaudio",
+      "--no-part"
     );
   } else {
     args.push(
       "-f", "bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]",
-      "--remux-video", "mp4",
       "--merge-output-format", "mp4",
       "--ffmpeg-location", ffmpegPath
     );
@@ -193,9 +190,7 @@ async function streamFromYTDLP(targetUrl, format, title, jobId) {
   args.push(
     "--newline",
     "--progress",
-    "--concurrent-fragments", "50",
     "--retries", "3",
-    "--verbose",
     "--fragment-retries", "3",
     "--js-runtimes", "node",
     "-o", filepath,
@@ -207,71 +202,74 @@ async function streamFromYTDLP(targetUrl, format, title, jobId) {
   const ytdlp = spawn(YTDLP_PATH, args);
 
   let stderr = "";
+  let stdout = "";
+  let settled = false;
 
-  const updateProgress = output => {
-    stderr += output;
+  function fail(message) {
+    if (settled) return;
+    settled = true;
 
-    console.log("YT-DLP:", output);
+    job.status = "error";
+    job.error = message;
+    console.error("Download failed:", message);
+  }
+
+  ytdlp.stdout.on("data", chunk => {
+    const output = chunk.toString();
+    stdout += output;
 
     const match = output.match(
-      /\[download\]\s+([\d.]+)%.*?at\s+([^\s]+).*?ETA\s+([^\s]+)/
+      /\[download\]\s+([\d.]+)%.*?(?:at\s+([^\s]+))?.*?(?:ETA\s+([^\s]+))?/
     );
 
     if (match) {
-      const job = singleDownloadJobs[jobId];
-
-      if (job) {
-        job.status = "downloading";
-        job.progress = parseFloat(match[1]);
-        job.speed = match[2];
-        job.eta = match[3];
-      }
+      job.status = "downloading";
+      job.progress = parseFloat(match[1]);
+      job.speed = match[2] || null;
+      job.eta = match[3] || null;
     }
-  };
-
-  ytdlp.stdout.on("data", d => {
-    updateProgress(d.toString());
   });
 
-  ytdlp.stderr.on("data", d => {
-    updateProgress(d.toString());
+  ytdlp.stderr.on("data", chunk => {
+    const output = chunk.toString();
+    stderr += output;
+
+    // yt-dlp sometimes writes progress to stderr.
+    const match = output.match(
+      /\[download\]\s+([\d.]+)%.*?(?:at\s+([^\s]+))?.*?(?:ETA\s+([^\s]+))?/
+    );
+
+    if (match) {
+      job.status = "downloading";
+      job.progress = parseFloat(match[1]);
+      job.speed = match[2] || null;
+      job.eta = match[3] || null;
+    }
+
+    console.log("YT-DLP:", output);
   });
 
   ytdlp.on("error", err => {
-    console.error("yt-dlp process error:", err);
-
-    const job = singleDownloadJobs[jobId];
-
-    if (job) {
-      job.status = "error";
-      job.error = err.message;
-    }
+    fail(err.message);
   });
 
   ytdlp.on("close", code => {
-    const job = singleDownloadJobs[jobId];
+    if (job.status === "error") return;
 
     if (code !== 0 || !fs.existsSync(filepath)) {
-      console.error("yt-dlp failed:", stderr);
-
-      if (job) {
-        job.status = "error";
-        job.error = "yt-dlp failed";
-      }
-
+      job.status = "error";
+      job.error = `Download failed (exit code ${code}).`;
       return;
     }
 
-    console.log("Download completed:", filepath);
+    job.status = "completed";
+    job.progress = 100;
+    job.speed = null;
+    job.eta = null;
+    job.file = filename;
+    job.filepath = filepath;
 
-    if (job) {
-      job.status = "completed";
-      job.progress = 100;
-      job.speed = null;
-      job.eta = null;
-      job.file = filename;
-      job.filepath = filepath;
-    }
+    console.log("MP3 READY:", filepath);
   });
 }
 
@@ -290,13 +288,13 @@ async function processPlaylist(jobId, extension) {
       video.status = "downloading";
       video.progress = 0;
 
-      const ext = extension === "audio" ? "mp3" : "mp4";
+      const ext = extension === "audio" || extension === "mp3" ? "mp3" : "mp4";
       const filename = safeTitle(video.title) + "." + ext;
       const filepath = path.join(DOWNLOAD_DIR, filename);
 
       const args = [];
 
-      if (extension === "audio") {
+      if (extension === "audio" || extension === "mp3") {
         args.push(
           "-f", "bestaudio",
           "--extract-audio",
@@ -371,32 +369,67 @@ async function processPlaylist(jobId, extension) {
 const app = express();
 
 app.get("/api/info", async (req, res) => {
-  await ensureYTDLP();
+  try {
+    if (!req.query.url) {
+      return res.status(400).json({
+        error: "Please provide a YouTube URL."
+      });
+    }
 
-  const info = await analyzeWithYTDLP(req.query.url);
+    await ensureYTDLP();
+    const info = await analyzeWithYTDLP(req.query.url);
+    if (!info) {
+      throw new Error("yt-dlp returned no information.");
+    }
 
-  if (info._type === "playlist") {
+    if (info._type === "playlist") {
+      return res.json({
+        type: "playlist",
+        title: info.title || "Untitled playlist",
+        videos: (info.entries || [])
+          .filter(v => v)
+          .map(v => ({
+            url: normalizeVideoUrl(v),
+            title: v.title || "Untitled video"
+          }))
+          .filter(v => v.url)
+      });
+    }
+
+    if (!info.webpage_url && !req.query.url) {
+      throw new Error("Could not identify the video URL.");
+    }
+
     return res.json({
-      type: "playlist",
-      title: info.title,
-      videos: info.entries.map(v => ({
-        url: normalizeVideoUrl(v),
-        title: v.title
-      }))
+      type: "video",
+      title: info.title || "Untitled video",
+      thumbnail: info.thumbnail || "",
+      url: info.webpage_url || req.query.url
+    });
+
+  } catch (err) {
+    console.error("ANALYZE ERROR:", err);
+    return res.status(500).json({
+      error: err.message || "Error analyzing the YouTube URL."
     });
   }
-
-  res.json({
-    type: "video",
-    title: info.title,
-    thumbnail: info.thumbnail,
-    url: info.webpage_url
-  });
 });
 
 // SINGLE DOWNLOADS
 app.get("/api/download/start", async (req, res) => {
   try {
+    const targetUrl = req.query.url;
+    const extension = req.query.extension;
+    const title = req.query.title || "download";
+
+    if (!targetUrl) {
+      return res.status(400).json({ error: "Missing video URL." });
+    }
+
+    if (!["audio", "mp3", "video", "mp4"].includes(extension)) {
+      return res.status(400).json({ error: "Unsupported download format." });
+    }
+
     await ensureYTDLP();
 
     const jobId =
@@ -413,20 +446,16 @@ app.get("/api/download/start", async (req, res) => {
       filepath: null
     };
 
-    streamFromYTDLP(
-      req.query.url,
-      req.query.extension,
-      req.query.title,
-      jobId
-    );
+    // Don't await this: the status endpoint tracks it.
+    streamFromYTDLP(targetUrl, extension, title, jobId);
 
-    res.json({ jobId });
+    return res.json({ jobId });
 
   } catch (err) {
     console.error("Download start error:", err);
 
-    res.status(500).json({
-      error: "Download failed"
+    return res.status(500).json({
+      error: err.message || "Download failed to start."
     });
   }
 });
